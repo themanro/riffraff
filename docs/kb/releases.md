@@ -5,10 +5,10 @@
 | v | Date | Status | Changes |
 |---|---|---|---|
 | 1–2 | 2026-06-25 | Live | First version; full-width neck; editable sequence numbers. |
-| 3 | 2026-06-25 | **Live (current)** | Effects picker with the full Headrush rig list. |
-| 4–12 | 2026-12 | Local | Voice entry, theory, drag notes, tab-note selection, translator, wood theme, instrument manager, colors toggle. |
-| 13 | 2026-12-06 | Local | Song structure view, print chart, copy as text, share links. |
-| 14 | 2026-12-07 | Local | Wood redesign: light surfaces, tokens, segmented controls, IBM Plex fonts, single-line rows, mobile layout. KB started. |
+| 3 | 2026-06-25 | Live | Effects picker with the full Headrush rig list. |
+| 4–12 | 2026-12 | Live with v14 | Voice entry, theory, drag notes, tab-note selection, translator, wood theme, instrument manager, colors toggle. |
+| 13 | 2026-12-06 | Live with v14 | Song structure view, print chart, copy as text, share links. |
+| 14 | 2026-12-07 | **Live (current)**, commit `7f1e30a` | Wood redesign: light surfaces, tokens, segmented controls, IBM Plex fonts, single-line rows, mobile layout. KB started. |
 
 ## Before a push
 
