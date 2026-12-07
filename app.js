@@ -122,6 +122,7 @@ let ui = {
   xlate: { open: false, inst: null, preset: null },        // instrument/tuning translator chooser
   instMgr: { open: false, draft: null, editId: null },     // custom-instrument manager
   shared: null,                                            // {song, insts} opened from a share link (read-only view)
+  defOpen: null, secSel: null, printFor: null,                             // structure view: expanded part card, highlighted section
 };
 
 const app = document.getElementById("app");
@@ -145,13 +146,13 @@ function newTrack(inst, name){
   return { id: uid(), name: name || INST(inst).label, instrument: inst,
            tuning: [...INST(inst).default], parts: [ newPart("Part 1") ] };
 }
-function newSong(){ const t = newTrack("guitar8","Gtr 1"); return { id: uid(), name:"", artist:"", bpm:"", sig:"4/4", structure:[], tracks:[t] }; }
+function newSong(){ const t = newTrack("guitar8","Gtr 1"); return { id: uid(), name:"", artist:"", bpm:"", sig:"4/4", structure:[], band:[], defs:[], tracks:[t] }; }
 
 function ensureValid(){
   if (!DB.songs.length) DB.songs = [ newSong() ];
   if (!DB.songs.some(s => s.id === DB.activeSongId)) DB.activeSongId = DB.songs[0].id;
+  DB.songs.forEach(migrateSong);
   const s = currentSong();
-  if (!Array.isArray(s.structure)) s.structure = [];
   if (!s.tracks.some(t => t.id === ui.trackId)) ui.trackId = s.tracks[0] ? s.tracks[0].id : null;
   const t = currentTrack();
   ui.partId = t && t.parts.some(p => p.id === ui.partId) ? ui.partId : (t && t.parts[0] ? t.parts[0].id : null);
@@ -841,9 +842,7 @@ function renderPart(t, p){
   const active = p.id === ui.partId;
   const tab = tabHtmlForPart(t, p);
   const legend = legendForPart(p, t.instrument);
-  const selBar = (ui.tabSelPart === p.id && ui.tabSel.size)
-    ? `<div class="tbar no-print">selection: ${ui.tabSel.size} note${ui.tabSel.size>1?"s":""} → apply <button data-action="tapply" data-tech="pm">PM</button><button data-action="tapply" data-tech="bend">bend</button><button data-action="tapply" data-tech="harm">harmonic</button><button data-action="tapply" data-tech="none">none</button> · <button data-action="tclear">deselect</button></div>`
-    : "";
+  const selBar = (ui.tabSelPart === p.id && ui.tabSel.size) ? renderSelBar() : "";
   return `<div class="part ${active?"active":""}">
     <div class="part-head" data-action="select-part" data-id="${p.id}">
       <span class="br">[</span><input data-bind="part.name" data-id="${p.id}" value="${esc(p.name)}" placeholder="part"><span class="br">]</span>
@@ -864,6 +863,20 @@ function renderPart(t, p){
       </div>` : ""}
   </div>`;
 }
+function renderSelBar(){
+  const sel = selNotes(), n = ui.tabSel.size, one = n === 1 && sel[0] ? sel[0].n : null;
+  return `<div class="tbar no-print">
+    <span class="muted">${n} note${n > 1 ? "s" : ""}</span>
+    <button data-action="tapply" data-tech="pm">PM</button><button data-action="tapply" data-tech="bend">bend</button><button data-action="tapply" data-tech="harm">harmonic</button><button data-action="tapply" data-tech="none">none</button>
+    <span class="sep"></span>
+    <span class="muted">fret</span>
+    <button data-action="tfret" data-d="-1" title="fret −1 (shift+↓)">−</button><input class="tfret" data-action="tfret-set" inputmode="numeric" value="${one ? one.fret : ""}" placeholder="·" title="type a fret"><button data-action="tfret" data-d="1" title="fret +1 (shift+↑)">+</button>
+    <span class="muted">string</span>
+    <button data-action="tstr" data-d="1" title="higher string, same pitch (↑)">↑</button><button data-action="tstr" data-d="-1" title="lower string, same pitch (↓)">↓</button>
+    <span class="sep"></span>
+    <button data-action="tdel" title="delete (⌫)">delete</button><button data-action="tclear" title="deselect (esc)">deselect</button>
+  </div>`;
+}
 function renderParts(){
   const t = currentTrack();
   if (!t) return "";
@@ -878,11 +891,81 @@ function renderParts(){
   </div>`;
 }
 function renderFooter(){
-  return `<div class="foot muted">click a fret to add — in individual-notes mode tap again to repeat it · drag a note to move it · double-click to remove · hover a tab number to see its note · click / shift-click tab notes to select a range, then apply a technique · b = bend · &lt;n&gt; = harmonic · PM line = palm mute · autosaves to this browser</div>`;
+  return `<div class="foot muted">click a fret to add — in individual-notes mode tap again to repeat it · drag a note to move it · double-click to remove · hover a tab number to see its note · click / shift-click tab notes to select a range, then apply a technique · selected tab notes: type a fret, ↑↓ string, shift+↑↓ fret ±1, ←→ next note, ⌫ delete · b = bend · &lt;n&gt; = harmonic · PM line = palm mute · autosaves to this browser</div>`;
 }
 /* ---------- song structure (band chart) ---------- */
+// A part (song.defs[]) is the master: name, color, note, layers (who plays what), tab links.
+// A section in structure[] is an instance of a part: {id, kind:"sec", def, bars, rep, note}. A pause keeps its own name.
 const QUICK_SECTIONS = ["intro","verse","pre-chorus","chorus","bridge","interlude","solo","breakdown","outro"];
-function newSection(name, kind){ return { id: uid(), kind: kind || "sec", name: name || "", bars: kind === "pause" ? 1 : 4, rep: 1, note: "", links: [] }; }
+const QUICK_BAND = ["guitar 1","guitar 2","bass","drums","vocals","keys"];
+const SEC_HUES = [28, 205, 140, 330, 52, 265, 175, 0, 95, 235];
+function newSection(def, kind, bars){
+  return kind === "pause" ? { id: uid(), kind: "pause", name: "break", bars: 1, rep: 1, note: "" }
+                          : { id: uid(), kind: "sec", def, bars: bars || 4, rep: 1, note: "" };
+}
+function newDef(song, name){
+  const cnt = SEC_HUES.map((_, i) => song.defs.filter(d => d.hue === i).length);
+  const d = { id: uid(), name: name || "", hue: cnt.indexOf(Math.min(...cnt)), note: "", layers: [], links: [] };
+  song.defs.push(d); return d;
+}
+function defOf(song, e){ return e && e.kind !== "pause" ? (song.defs || []).find(d => d.id === e.def) || null : null; }
+function defByName(song, name){ const k = String(name || "").trim().toLowerCase(); return k ? song.defs.find(d => d.name.trim().toLowerCase() === k) : null; }
+function defName(d){ return (d && d.name) || "untitled part"; }
+function defUses(song, d){ return song.structure.filter(e => e.def === d.id); }
+function layerOf(d, b){ return d ? d.layers.find(l => l.b === b) || null : null; }
+function addInstance(song, d, at){
+  const prev = [...song.structure].reverse().find(x => x.def === d.id);
+  const e = newSection(d.id, "sec", prev ? prev.bars : 4);
+  if (at == null) song.structure.push(e); else song.structure.splice(at, 0, e);
+  return e;
+}
+function hueStyle(d){ return d ? `--h:${SEC_HUES[d.hue % SEC_HUES.length]}` : ""; }
+
+// migration: old sections carried name + links. Same name → one part. "name: gtr1 chugs + drums" → layers.
+const INST_RE = /\b(?:guitar|gtr)\s*\d*|\bbass\b|\bdrums?\b|\bkeys\b|\bsynth\w*|\bvocals?\b|\bvox\b|\bperc\w*/i;
+function bandKey(n){ return String(n || "").toLowerCase().replace(/\s+/g, "").replace(/s$/, ""); }
+function parseLayers(song, text){
+  const out = { layers: [], rest: [] };
+  text.split(/\s*(?:\+|,|&|\band\b)\s*/i).map(x => x.trim()).filter(Boolean).forEach(piece => {
+    const m = piece.match(INST_RE);
+    if (!m){ out.rest.push(piece); return; }
+    let mem = song.band.find(x => bandKey(x.name) === bandKey(m[0]));
+    if (!mem){ mem = { id: uid(), name: m[0].trim().toLowerCase() }; song.band.push(mem); }
+    const what = (piece.slice(0, m.index) + " " + piece.slice(m.index + m[0].length)).replace(/\s+/g, " ").trim();
+    const ex = out.layers.find(l => l.b === mem.id);
+    if (ex) ex.what = [ex.what, what].filter(Boolean).join(", "); else out.layers.push({ b: mem.id, what });
+  });
+  return out;
+}
+const BAND_ORDER = [/guitar|gtr/, /bass/, /drum|perc/, /key|synth/, /voc|vox/];
+function bandRank(m){ const k = m.name.toLowerCase(); const i = BAND_ORDER.findIndex(r => r.test(k)); return i < 0 ? BAND_ORDER.length : i; }
+function migrateSong(s){
+  if (!Array.isArray(s.structure)) s.structure = [];
+  if (!Array.isArray(s.band)) s.band = [];
+  if (!Array.isArray(s.defs)) s.defs = [];
+  s.defs.forEach(d => { if (!Array.isArray(d.layers)) d.layers = []; if (!Array.isArray(d.links)) d.links = []; if (d.note == null) d.note = ""; if (d.name == null) d.name = ""; });
+  const byName = new Map();
+  s.structure.forEach(e => {
+    if (e.kind === "pause"){ delete e.links; return; }
+    if (e.def && s.defs.some(d => d.id === e.def)) return;
+    const raw = String(e.name || "").trim(), k = raw.toLowerCase();
+    let d = byName.get(k);
+    if (!d){
+      const ci = raw.indexOf(":");
+      const head = ci > 0 ? raw.slice(0, ci).trim() : raw;
+      const tail = ci > 0 ? raw.slice(ci + 1) : (raw.includes("+") ? raw : "");
+      const p = tail ? parseLayers(s, tail) : { layers: [], rest: [] };
+      d = newDef(s, head); d.layers = p.layers;
+      if (ci > 0) d.note = p.rest.join(", ");        // with no colon, the full text stays in the name
+      byName.set(k, d);
+    }
+    (e.links || []).forEach(l => { if (!d.links.some(x => x.t === l.t && x.p === l.p)) d.links.push({ t: l.t, p: l.p }); });
+    e.def = d.id; e.kind = "sec"; delete e.name; delete e.links;
+    if (e.note == null) e.note = "";
+  });
+  if (byName.size) s.band.sort((a, b) => bandRank(a) - bandRank(b) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
 function beatsPerBar(song){ const m = String(song.sig || "4/4").match(/^\s*(\d+)/); const n = m ? +m[1] : 4; return n > 0 ? n : 4; }
 function isWhole(x){ return Math.abs(x - Math.round(x)) < 1e-6; }
 function parseLen(str, bpb){                                        // "4" = 4 bars, "2b" = 2 beats
@@ -900,7 +983,8 @@ function lenText(bars, bpb){
   return (+bars.toFixed(2)) + " bars";
 }
 function entryLen(song, e){ return lenText(e.bars || 1, beatsPerBar(song)) + ((e.rep || 1) > 1 ? " ×" + e.rep : ""); }
-function entryName(e){ return e.name || (e.kind === "pause" ? "break" : "section"); }
+function entryShort(song, e){ return lenInput(e.bars || 1, beatsPerBar(song)) + ((e.rep || 1) > 1 ? " ×" + e.rep : ""); }
+function entryName(e, song){ return e.kind === "pause" ? (e.name || "break") : defName(defOf(song, e)); }
 function structStats(song){                                         // bar numbers count a short (beats) pause as one bar
   const bpb = beatsPerBar(song); let bar = 1, beats = 0; const starts = [];
   (song.structure || []).forEach(e => { starts.push(bar); bar += Math.ceil((e.bars || 1) - 1e-6) * (e.rep || 1); beats += (e.bars || 1) * bpb * (e.rep || 1); });
@@ -918,12 +1002,12 @@ function chartMeta(song){
   return [song.bpm ? song.bpm + " bpm" : "", song.sig || "4/4", ui.showTheory ? songKeyName(song) : "",
           (song.structure || []).length ? st.total + " bars" : "", st.secs != null && st.total ? "~" + fmtDur(st.secs) : ""].filter(Boolean);
 }
-function linkObjs(song, e){
-  return (e.links || []).map(l => { const t = song.tracks.find(x => x.id === l.t); const p = t && t.parts.find(x => x.id === l.p); return p ? { t, p } : null; }).filter(Boolean);
+function defLinkObjs(song, d){
+  return (d ? d.links : []).map(l => { const t = song.tracks.find(x => x.id === l.t); const p = t && t.parts.find(x => x.id === l.p); return p ? { t, p } : null; }).filter(Boolean);
 }
-function partUsage(song, t, p){
-  const names = (song.structure || []).filter(e => (e.links || []).some(l => l.t === t.id && l.p === p.id)).map(entryName);
-  return [...new Set(names)];
+function linkObjs(song, e){ return defLinkObjs(song, defOf(song, e)); }
+function partUsage(song, t, p){                                     // names of the song parts that use this recorded tab
+  return song.defs.filter(d => d.links.some(l => l.t === t.id && l.p === p.id) && defUses(song, d).length).map(defName);
 }
 function unplacedParts(song){
   const out = [];
@@ -931,54 +1015,112 @@ function unplacedParts(song){
   return out;
 }
 function partLabel(song, o){ return (o.p.name || "Part") + (song.tracks.length > 1 ? " · " + (o.t.name || "track") : ""); }
-const SEC_HUES = [28, 205, 140, 330, 52, 265, 175, 0, 95, 235];
-function secBase(e){ return (e.name || "").toLowerCase().replace(/\s*(var(iation)?\.?|repeat|reprise|again|\d+|'+)\s*$/, "").trim(); }
-function secBg(e, song){                                            // wood + colors: same section name → same shade
-  if (!colorsOn() || e.kind === "pause") return "";
-  const k = secBase(e); if (!k) return "";
-  const order = [...new Set((song.structure || []).filter(x => x.kind !== "pause").map(secBase).filter(Boolean))];
-  const h = SEC_HUES[order.indexOf(k) % SEC_HUES.length];
-  return `background:hsl(${h} 70% 91%);color:hsl(${h} 55% 26%);box-shadow:inset 0 0 0 1px hsl(${h} 50% 82%)`;
+function layerText(song, d){
+  return song.band.map(m => { const l = layerOf(d, m.id); return l ? m.name + (l.what ? " " + l.what : "") : null; }).filter(Boolean).join(" · ");
 }
 function chartLines(song){                                          // plain text, reads fine in any chat app
   const st = structStats(song), S = song.structure || [], L = [];
   const meta = chartMeta(song); if (meta.length) L.push(meta.join(" · "));
   if (!S.length) return L;
-  L.push(S.map(e => (e.kind === "pause" ? "‖ " : "") + entryName(e) + ((e.rep || 1) > 1 ? " ×" + e.rep : "")).join(" → "));
+  L.push(S.map(e => (e.kind === "pause" ? "‖ " : "") + entryName(e, song) + ((e.rep || 1) > 1 ? " ×" + e.rep : "")).join(" → "));
   L.push("");
-  S.forEach((e, i) => {
-    const links = linkObjs(song, e).map(o => partLabel(song, o));
-    L.push(`${i + 1}. ${e.kind === "pause" ? "‖ " : ""}${entryName(e)} — ${entryLen(song, e)} (bar ${st.starts[i]})`
-      + (e.note ? " · " + e.note : "") + (links.length ? " · tab: " + links.join(", ") : ""));
-  });
+  S.forEach((e, i) => L.push(`${i + 1}. ${e.kind === "pause" ? "‖ " : ""}${entryName(e, song)} — ${entryLen(song, e)} (bar ${st.starts[i]})${e.note ? " · " + e.note : ""}`));
+  const used = song.defs.filter(d => defUses(song, d).length);
+  if (used.length){
+    L.push(""); L.push("PARTS");
+    used.forEach(d => {
+      const tabs = defLinkObjs(song, d).map(o => partLabel(song, o));
+      L.push(`${defName(d)}: ${[layerText(song, d), d.note, tabs.length ? "tab: " + tabs.join(", ") : ""].filter(Boolean).join(" · ") || "—"}`);
+    });
+  }
   return L;
 }
 function chartText(song){
   const title = (song.name || "Untitled") + (song.artist ? " — " + song.artist : "");
   return [title, ...chartLines(song)].join("\n");
 }
-function renderRoadmap(song){
+
+// arrangement: top row = parts, one lane per band member. Width follows bars.
+function arrGrid(song, items, band, interactive, scale, paper){            // items = [{e, i, w}]; scale = bars the grid width stands for
+  const st = structStats(song), S = items.map(x => x.e);
+  const act = e => interactive ? ` data-action="arr-sec" data-id="${e.id}"` : "";
+  const sel = e => interactive && ui.secSel === e.id ? " sel" : "";
+  const fill = scale - items.reduce((a, x) => a + x.w, 0) > 1e-6;
+  const pad = fill ? `<div class="afill"></div>` : "";
+  let h = `<div class="alab"></div>` + items.map(x => `<div class="aruler">${st.starts[x.i]}</div>`).join("") + pad;
+  h += `<div class="alab"></div>` + S.map(e => {
+    const d = defOf(song, e), tip = esc(entryName(e, song) + " — " + entryLen(song, e) + (e.note ? " · " + e.note : ""));
+    if (!d) return `<div class="ahead pz${sel(e)}"${act(e)} title="${tip}"><b>‖</b></div>`;
+    const bm = barMarks(blockBars(e), e.rep || 1);
+    return `<div class="ahead hue${bm.cls}${sel(e)}" style="${hueStyle(d)}${bm.css}"${act(e)} title="${tip}"><b>${paper ? esc(defName(d)).replace(/([+,\/])/g, "$1<wbr>") : esc(defName(d))}</b><i>${esc(entryShort(song, e))}</i></div>`;
+  }).join("") + pad;
+  band.forEach(m => {
+    h += `<div class="alab" title="${esc(m.name)}">${esc(m.name)}</div>`;
+    for (let i = 0; i < S.length;){
+      const e = S[i], d = defOf(song, e), l = layerOf(d, m.id);
+      if (!l){ h += `<div class="acell${e.kind === "pause" ? " pz" : ""}"></div>`; i++; continue; }
+      let j = i + 1;
+      while (j < S.length && S[j].def === e.def) j++;                // same part back to back = one block
+      const bm = j - i > 1 ? barMarks(S.slice(i, j).reduce((a, x) => a + blockBars(x), 0), 1) : barMarks(blockBars(e), e.rep || 1);
+      h += `<div class="acell on hue${bm.cls}${sel(e)}" style="${hueStyle(d)};grid-column:span ${j - i}${bm.css}"${act(e)} title="${esc(m.name + (l.what ? ": " + l.what : ""))}">${l.what ? `<span>${esc(l.what)}</span>` : ""}</div>`;
+      i = j;
+    }
+    h += pad;
+  });
+  const cols = items.map(x => `minmax(0,${+x.w.toFixed(3)}fr)`).join(" ") + (fill ? ` minmax(0,${+(scale - items.reduce((a, x) => a + x.w, 0)).toFixed(3)}fr)` : "");
+  return `<div class="arr" style="grid-template-columns:var(--labw) ${cols};min-width:calc(var(--labw) + ${+scale.toFixed(2)} * var(--barw))">${h}</div>`;
+}
+function barMarks(n, r){                                            // bar lines inside a block; heavier line where a repeat starts
+  const cls = (n > 1 ? " bars" : "") + (r > 1 ? " reps" : "");
+  return { cls, css: cls ? `;--n:${n};--r:${r}` : "" };
+}
+function blockBars(e){ return Math.max(1, Math.round((e.bars || 1) * (e.rep || 1))); }
+function arrItems(song){ return (song.structure || []).map((e, i) => ({ e, i, w: Math.max(0.5, (e.bars || 1) * (e.rep || 1)) })); }
+function renderArrange(song, interactive, band){                    // screen: one line, scrolls sideways
+  const items = arrItems(song); if (!items.length) return "";
+  return `<div class="arrwrap">${arrGrid(song, items, band || song.band, interactive, items.reduce((a, x) => a + x.w, 0))}</div>`;
+}
+const PRINT_BARS = 8;                                               // print: lines of 8 bars, same scale on every line, like systems on a score
+function renderArrangePrint(song, band){
+  const items = arrItems(song); if (!items.length) return "";
+  const lines = []; let cur = [], acc = 0;
+  items.forEach(x => { if (cur.length && acc + x.w > PRINT_BARS + 1e-6){ lines.push(cur); cur = []; acc = 0; } cur.push(x); acc += x.w; });
+  if (cur.length) lines.push(cur);
+  return `<div class="arrprint">${lines.map(L => arrGrid(song, L, band || song.band, false, Math.max(PRINT_BARS, L.reduce((a, x) => a + x.w, 0)), true)).join("")}</div>`;
+}
+// print + shared view: one row per section, one column per band member
+function renderMatrix(song, band){
   const S = song.structure || [];
   if (!S.length) return "";
-  return `<div class="road">${S.map(e => {
-    const w = Math.max(0.5, (e.bars || 1) * (e.rep || 1)), bg = secBg(e, song);
-    return `<div class="rs${e.kind === "pause" ? " pz" : ""}" style="flex:${w} 1 0${bg ? ";" + bg : ""}" title="${esc(entryName(e) + " — " + entryLen(song, e))}">
-      <b>${e.kind === "pause" ? "‖" : esc(entryName(e))}</b><i>${esc(lenInput(e.bars || 1, beatsPerBar(song)))}${(e.rep || 1) > 1 ? " ×" + e.rep : ""}</i></div>`;
-  }).join("")}</div>`;
-}
-function renderChart(song){                                         // static chart: print + shared view
-  const st = structStats(song), S = song.structure || [];
-  const meta = chartMeta(song);
-  const rows = S.map((e, i) => `<tr class="${e.kind === "pause" ? "pz" : ""}">
-      <td class="cnum">${i + 1}</td><td class="cnum">${st.starts[i]}</td>
-      <td class="cname">${e.kind === "pause" ? "‖ " : ""}${esc(entryName(e))}</td>
+  const st = structStats(song), B = band || song.band, solo = B.length === 1 && B !== song.band;
+  const rows = S.map((e, i) => {
+    const d = defOf(song, e);
+    if (!d) return `<tr class="pz"><td class="cnum">${i + 1}</td><td class="cnum">${st.starts[i]}</td><td class="cname">‖ ${esc(entryName(e, song))}</td><td class="clen">${esc(entryLen(song, e))}</td>${B.map(() => "<td></td>").join("")}<td>${esc(e.note || "")}</td></tr>`;
+    const tacet = solo && !layerOf(d, B[0].id);
+    return `<tr${tacet ? ` class="tacet"` : ""}><td class="cnum">${i + 1}</td><td class="cnum">${st.starts[i]}</td>
+      <td class="cname cpart"><span class="sw hue" style="${hueStyle(d)}"></span>${esc(defName(d))}</td>
       <td class="clen">${esc(entryLen(song, e))}</td>
-      <td>${esc(e.note || "")}</td>
-      <td>${esc(linkObjs(song, e).map(o => partLabel(song, o)).join(", "))}</td></tr>`).join("");
+      ${B.map(m => { const l = layerOf(d, m.id); return `<td class="clay">${l ? esc(l.what || "•") : solo ? "tacet" : ""}</td>`; }).join("")}
+      <td>${esc([d.note, e.note].filter(Boolean).join(" · "))}</td></tr>`;
+  }).join("");
+  return `<table class="ctab${solo ? " solo" : ""}"><thead><tr><th>#</th><th>bar</th><th>part</th><th>length</th>${B.map(m => `<th>${esc(m.name)}</th>`).join("")}<th>notes</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+function trackIsMember(t, m){ const n = x => bandKey(x).replace(/^gtr/, "guitar"); return n(t.name) === n(m.name); }
+function memberLinks(song, d, m){                                   // tabs for one member: tracks named like the member, else all of the part's tabs
+  const all = defLinkObjs(song, d);
+  if (!m) return all;
+  if (!layerOf(d, m.id)) return [];
+  const own = all.filter(o => trackIsMember(o.t, m));
+  return own.length ? own : all;
+}
+function renderChart(song, memberId){                               // static chart: print + shared view. memberId = one band member's copy
+  const S = song.structure || [], meta = chartMeta(song);
+  const m = memberId ? song.band.find(x => x.id === memberId) : null;
+  const band = m ? [m] : song.band;
   let tabs = "";
   if (song.chartTabs !== false){
     const seen = new Set(), list = [];
-    if (S.length) S.forEach(e => linkObjs(song, e).forEach(o => { const k = o.t.id + "|" + o.p.id; if (!seen.has(k)){ seen.add(k); list.push(o); } }));
+    if (S.length) S.forEach(e => memberLinks(song, defOf(song, e), m).forEach(o => { const k = o.t.id + "|" + o.p.id; if (!seen.has(k)){ seen.add(k); list.push(o); } }));
     else song.tracks.forEach(t => t.parts.forEach(p => list.push({ t, p })));
     tabs = list.filter(o => o.p.blocks.length).map(o => {
       const used = partUsage(song, o.t, o.p), lg = legendForPart(o.p, o.t.instrument);
@@ -987,10 +1129,11 @@ function renderChart(song){                                         // static ch
         <pre class="tab">${esc(tabTextForPart(o.t, o.p))}</pre>${lg.length ? `<div class="legend">${lg.map(esc).join("   ")}</div>` : ""}</div>`;
     }).join("");
   }
-  return `<div class="chhead"><div class="ctitle">${esc(song.name || "Untitled")}${song.artist ? ` <span class="muted">— ${esc(song.artist)}</span>` : ""}</div>
+  return `<div class="chhead"><div class="ctitle">${esc(song.name || "Untitled")}${song.artist ? ` <span class="muted">— ${esc(song.artist)}</span>` : ""}${m ? `<span class="cfor">${esc(m.name)}</span>` : ""}</div>
       ${meta.length ? `<div class="cmeta">${esc(meta.join(" · "))}</div>` : ""}</div>
-    ${renderRoadmap(song)}
-    ${S.length ? `<table class="ctab"><thead><tr><th>#</th><th>bar</th><th>part</th><th>length</th><th>notes</th><th>tab</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+    <div class="no-print">${renderArrange(song, false, band)}</div>
+    <div class="print-only">${renderArrangePrint(song, band)}</div>
+    ${renderMatrix(song, band)}
     ${tabs ? `<div class="ctabs">${tabs}</div>` : ""}`;
 }
 function partOptions(song){
@@ -1006,23 +1149,58 @@ function renderModeBar(view){
     <button data-action="view-struct" class="${view === "struct" ? "on" : ""}">song structure</button>
   </div>`;
 }
+function renderSeqRow(s, e, i, st){
+  const pz = e.kind === "pause", d = defOf(s, e);
+  const name = pz
+    ? `<input data-sbind="name" data-id="${e.id}" value="${esc(e.name)}" placeholder="break">`
+    : `<select class="defsel hue" style="${hueStyle(d)}" data-action="sec-def" data-id="${e.id}">${s.defs.map(x => `<option value="${x.id}"${x.id === e.def ? " selected" : ""}>${esc(defName(x))}</option>`).join("")}<option value="__new">+ new part…</option></select>`;
+  return `<div class="srow${pz ? " pz" : ""}${ui.secSel === e.id ? " sel" : ""}">
+    <span class="sn${d ? " hue" : ""}" style="${hueStyle(d)}">${i + 1}</span>
+    <span class="muted">${st.starts[i]}</span>
+    ${name}
+    <input class="num" data-sbind="bars" data-id="${e.id}" value="${esc(lenInput(e.bars || 1, st.bpb))}" title="bars, or beats: 2b">
+    <span class="rep">×<input class="num" data-sbind="rep" data-id="${e.id}" value="${e.rep || 1}"></span>
+    <input data-sbind="note" data-id="${e.id}" value="${esc(e.note)}" placeholder="notes">
+    <span class="sbtns"><b data-action="sec-move" data-id="${e.id}" data-dir="-1" title="up">↑</b><b data-action="sec-move" data-id="${e.id}" data-dir="1" title="down">↓</b><b data-action="sec-dup" data-id="${e.id}" title="repeat">⧉</b><b data-action="sec-del" data-id="${e.id}" title="remove">×</b></span>
+  </div>`;
+}
+function renderPartCard(s, d, opts){
+  const uses = defUses(s, d), open = ui.defOpen === d.id;
+  const bars = uses.reduce((a, e) => a + (e.bars || 1) * (e.rep || 1), 0);
+  const links = defLinkObjs(s, d).map(o => `<span class="chip"><span class="lnk" data-action="go-part" data-t="${o.t.id}" data-p="${o.p.id}">${esc(partLabel(s, o))}</span><b data-action="def-unlink" data-id="${d.id}" data-t="${o.t.id}" data-p="${o.p.id}">×</b></span>`).join("");
+  const head = `<div class="pchead" data-action="def-open" data-id="${d.id}">
+      <span class="sw hue" style="${hueStyle(d)}"></span>
+      <b class="pcname">${esc(defName(d))}</b>
+      <span class="muted pcuse">${uses.length ? "×" + uses.length + " · " + lenText(bars, beatsPerBar(s)) : "unused"}</span>
+      <button class="pcadd" data-action="def-place" data-id="${d.id}" title="add to the end of the song">+ add</button>
+    </div>`;
+  if (!open){
+    const sum = [layerText(s, d), d.note].filter(Boolean).join(" · ");
+    return `<div class="pcard" id="pc-${d.id}">${head}${sum ? `<div class="pcsum" data-action="def-open" data-id="${d.id}">${esc(sum)}</div>` : ""}</div>`;
+  }
+  return `<div class="pcard open" id="pc-${d.id}">${head}
+    <div class="pcbody">
+      <div class="pcf"><input class="pcin" data-dbind="name" data-id="${d.id}" value="${esc(d.name)}" placeholder="part name"></div>
+      <div class="pcf swatches">${SEC_HUES.map((h, i) => `<b class="swatch hue${d.hue === i ? " on" : ""}" style="--h:${h}" data-action="def-hue" data-id="${d.id}" data-h="${i}"></b>`).join("")}</div>
+      <div class="layers">${s.band.map(m => { const l = layerOf(d, m.id); return `<div class="lrow${l ? " on" : ""}">
+          <button class="lwho${l ? " on" : ""}" data-action="def-layer" data-id="${d.id}" data-b="${m.id}">${esc(m.name)}</button>
+          <input data-lbind="what" data-id="${d.id}" data-b="${m.id}" value="${esc(l ? l.what : "")}" placeholder="${l ? "plays…" : "—"}"></div>`; }).join("")}
+        ${s.band.length ? "" : `<div class="muted">add band members above</div>`}
+      </div>
+      <div class="pcf"><input class="pcin" data-dbind="note" data-id="${d.id}" value="${esc(d.note)}" placeholder="note for every use"></div>
+      <div class="pcf links">${links}<select data-action="def-link" data-id="${d.id}">${opts}</select></div>
+      <div class="pcf pcact"><button data-action="def-dup" data-id="${d.id}">duplicate part</button><span class="grow"></span><button data-action="def-del" data-id="${d.id}">delete</button></div>
+    </div></div>`;
+}
+function renderBand(s){
+  const mem = s.band.map(m => `<span class="chip bm"><input data-band="name" data-id="${m.id}" value="${esc(m.name)}" size="${Math.max(3, m.name.length)}"><b data-action="band-del" data-id="${m.id}" title="remove">×</b></span>`).join("");
+  const quick = QUICK_BAND.filter(n => !s.band.some(m => bandKey(m.name) === bandKey(n)));
+  return `<div class="band"><span class="muted">band</span>${mem}
+    <button class="q" data-action="band-add">+ member</button>
+    ${s.band.length < 3 ? quick.map(n => `<button class="q" data-action="band-add" data-name="${n}">${n}</button>`).join("") : ""}</div>`;
+}
 function renderStructure(){
   const s = currentSong(), st = structStats(s), S = s.structure, opts = partOptions(s);
-  const rows = S.map((e, i) => {
-    const pz = e.kind === "pause";
-    const links = linkObjs(s, e).map(o => `<span class="chip"><span class="lnk" data-action="go-part" data-t="${o.t.id}" data-p="${o.p.id}">${esc(partLabel(s, o))}</span><b data-action="unlink" data-id="${e.id}" data-t="${o.t.id}" data-p="${o.p.id}">×</b></span>`).join("");
-    const bg = secBg(e, s);
-    return `<div class="srow${pz ? " pz" : ""}">
-      <span class="sn"${bg ? ` style="${bg}"` : ""}>${i + 1}</span>
-      <span class="muted">${st.starts[i]}</span>
-      <input data-sbind="name" data-id="${e.id}" value="${esc(e.name)}" placeholder="${pz ? "break" : "section"}">
-      <input class="num" data-sbind="bars" data-id="${e.id}" value="${esc(lenInput(e.bars || 1, st.bpb))}" title="bars, or beats: 2b">
-      <span class="rep">×<input class="num" data-sbind="rep" data-id="${e.id}" value="${e.rep || 1}"></span>
-      <input data-sbind="note" data-id="${e.id}" value="${esc(e.note)}" placeholder="notes">
-      <span class="links">${links}${pz ? "" : `<select data-action="link-part" data-id="${e.id}">${opts}</select>`}</span>
-      <span class="sbtns"><b data-action="sec-move" data-id="${e.id}" data-dir="-1" title="up">↑</b><b data-action="sec-move" data-id="${e.id}" data-dir="1" title="down">↓</b><b data-action="sec-dup" data-id="${e.id}" title="duplicate">⧉</b><b data-action="sec-del" data-id="${e.id}" title="remove">×</b></span>
-    </div>`;
-  }).join("");
   const un = unplacedParts(s);
   const anyTabs = s.tracks.some(t => t.parts.some(p => p.blocks.length));
   return `<div class="no-print">
@@ -1032,46 +1210,79 @@ function renderStructure(){
       <label><input class="num" data-bind="song.sig" value="${esc(s.sig || "4/4")}"> time</label>
       ${S.length ? `<span class="muted">${st.total} bars${st.secs != null ? " · ~" + fmtDur(st.secs) : ""}</span>` : ""}
     </div>
-    ${renderRoadmap(s)}
-    ${S.length ? `<div class="srows"><div class="srow hd"><span>#</span><span>bar</span><span>part</span><span>bars</span><span>×</span><span>notes</span><span>tab</span><span></span></div>${rows}</div>` : ""}
-    <div class="sbar">
-      <button data-action="sec-add">+ section</button>
-      ${QUICK_SECTIONS.map(n => `<button class="q" data-action="sec-add" data-name="${n}">${n}</button>`).join("")}
-      <button data-action="sec-pause">+ pause</button>
-      ${!S.length && anyTabs ? `<span class="sep"></span><button data-action="struct-from-parts">build from recorded parts</button>` : ""}
+    ${renderArrange(s, true)}
+    <div class="sgrid">
+      <div class="scol">
+        <h3 class="sub">Sequence</h3>
+        ${S.length ? `<div class="srows"><div class="srow hd"><span>#</span><span>bar</span><span>part</span><span>bars</span><span>×</span><span>notes</span><span></span></div>${S.map((e, i) => renderSeqRow(s, e, i, st)).join("")}</div>` : ""}
+        <div class="sbar">
+          <button data-action="sec-add">+ section</button>
+          ${QUICK_SECTIONS.map(n => `<button class="q" data-action="sec-add" data-name="${n}">${n}</button>`).join("")}
+          <button data-action="sec-pause">+ pause</button>
+          ${!S.length && anyTabs ? `<span class="sep"></span><button data-action="struct-from-parts">build from recorded parts</button>` : ""}
+        </div>
+        ${un.length && S.length ? `<div class="unplaced"><span class="muted">unplaced tabs:</span>${un.map(o => `<button data-action="place-part" data-t="${o.t.id}" data-p="${o.p.id}">+ ${esc(partLabel(s, o))}</button>`).join("")}</div>` : ""}
+      </div>
+      <div class="scol lib">
+        <h3 class="sub">Parts</h3>
+        ${renderBand(s)}
+        <div class="pcards">${s.defs.map(d => renderPartCard(s, d, opts)).join("")}</div>
+        <div class="sbar"><button data-action="def-add">+ new part</button></div>
+      </div>
     </div>
-    ${un.length && S.length ? `<div class="unplaced"><span class="muted">unplaced tabs:</span>${un.map(o => `<button data-action="place-part" data-t="${o.t.id}" data-p="${o.p.id}">+ ${esc(partLabel(s, o))}</button>`).join("")}</div>` : ""}
     <h2 class="sect">Share</h2>
     <div class="sbar">
       <button data-action="chart-tabs" class="${s.chartTabs !== false ? "on" : ""}">tabs in chart: ${s.chartTabs !== false ? "on" : "off"}</button>
-      <button data-action="print">print</button>
+      ${renderPrintBtns(s)}
       <button data-action="copy-chart">copy as text</button>
       <button data-action="copy-link">copy share link</button>
     </div>
   </div>
-  <div class="print-only chart">${renderChart(s)}</div>`;
+  <div class="print-only chart">${renderChart(s, ui.printFor)}</div>`;
+}
+function renderPrintBtns(song){
+  if (!song.band.length || !(song.structure || []).length) return `<button data-action="print">print</button>`;
+  return `<span class="seg printseg"><button data-action="print-for" class="${ui.printFor ? "" : "on"}">print all</button>${song.band.map(m => `<button data-action="print-for" data-id="${m.id}" class="${ui.printFor === m.id ? "on" : ""}">${esc(m.name || "member")}</button>`).join("")}</span>`;
 }
 function renderShared(){
   return `<div class="bar no-print">
     <span class="brand">riffraff</span><span class="sep"></span><span class="muted">shared song</span><span class="sep"></span>
-    <button data-action="print">print</button>
+    ${renderPrintBtns(ui.shared.song)}
     <button data-action="shared-save">save to my songs</button>
     <button data-action="shared-close">close</button>
   </div>
-  <div class="chart">${renderChart(ui.shared.song)}</div>`;
+  <div class="chart">${renderChart(ui.shared.song, ui.printFor)}</div>`;
 }
 function applySbind(el, doRender){
-  const s = currentSong(), e = (s.structure || []).find(x => x.id === el.dataset.id);
-  if (!e) return;
-  const f = el.dataset.sbind, v = el.value;
-  if (f === "name") e.name = v;
-  else if (f === "note") e.note = v;
-  else if (f === "bars"){ const n = parseLen(v, beatsPerBar(s)); if (n != null) e.bars = n; }
-  else if (f === "rep"){ const n = parseInt(v, 10); if (n >= 1) e.rep = Math.min(n, 99); }
+  const s = currentSong(), id = el.dataset.id, v = el.value, ds = el.dataset;
+  if (ds.dbind){ const d = s.defs.find(x => x.id === id); if (d) d[ds.dbind] = v; }
+  else if (ds.lbind){
+    const d = s.defs.find(x => x.id === id); if (!d) return;
+    let l = layerOf(d, ds.b);
+    if (!l && v.trim()){ l = { b: ds.b, what: "" }; d.layers.push(l); d.layers.sort((a, b) => s.band.findIndex(m => m.id === a.b) - s.band.findIndex(m => m.id === b.b)); }
+    if (l) l.what = v;
+  }
+  else if (ds.band){ const m = s.band.find(x => x.id === id); if (m) m.name = v; }
+  else {
+    const e = (s.structure || []).find(x => x.id === id); if (!e) return;
+    const f = ds.sbind;
+    if (f === "name") e.name = v;
+    else if (f === "note") e.note = v;
+    else if (f === "bars"){ const n = parseLen(v, beatsPerBar(s)); if (n != null) e.bars = n; }
+    else if (f === "rep"){ const n = parseInt(v, 10); if (n >= 1) e.rep = Math.min(n, 99); }
+  }
   persist();
   if (doRender) render();
 }
-function structFromParts(s){                                        // one section per part name; same-named parts on other tracks link together
+function addSectionNamed(s, name){                                  // reuse the part with that name, or make it
+  let d = defByName(s, name), fresh = false;
+  if (!d){ d = newDef(s, name || ""); fresh = true; }
+  const e = addInstance(s, d);
+  if (fresh){ ui.defOpen = d.id; }
+  ui.secSel = e.id;
+  return { d, e, fresh };
+}
+function structFromParts(s){                                        // one part per recorded-part name; same-named parts on other tracks link together
   const groups = new Map();
   s.tracks.forEach(t => t.parts.forEach(p => {
     if (!p.blocks.length) return;
@@ -1079,7 +1290,7 @@ function structFromParts(s){                                        // one secti
     if (!groups.has(k)) groups.set(k, { name: p.name, links: [] });
     groups.get(k).links.push({ t: t.id, p: p.id });
   }));
-  groups.forEach(g => { const e = newSection(g.name); e.links = g.links; s.structure.push(e); });
+  groups.forEach(g => { const d = newDef(s, g.name); d.links = g.links; addInstance(s, d); });
 }
 
 /* ---------- share links: whole song packed into the URL hash (never sent to a server) ---------- */
@@ -1106,6 +1317,7 @@ async function openShared(){
   try {
     const obj = await unpackJson(m[1]);
     if (!obj || !obj.song || !Array.isArray(obj.song.tracks)) throw new Error("bad");
+    migrateSong(obj.song);
     ui.shared = obj;
   } catch (err){ alert("This share link looks broken."); clearHash(); }
   render();
@@ -1122,7 +1334,8 @@ function render(){
   const ae = document.activeElement;
   let fsel = null, fs = 0, fe = 0;
   if (ae && ae.tagName === "INPUT" && app.contains(ae)){
-    fsel = ae.dataset.sbind ? `[data-sbind="${ae.dataset.sbind}"][data-id="${ae.dataset.id}"]`
+    const dk = ["sbind", "dbind", "lbind", "band"].find(k => ae.dataset[k]);
+    fsel = dk ? `[data-${dk}="${ae.dataset[dk]}"][data-id="${ae.dataset.id}"]${ae.dataset.b ? `[data-b="${ae.dataset.b}"]` : ""}`
          : ae.dataset.bind ? `[data-bind="${ae.dataset.bind}"]${ae.dataset.id ? `[data-id="${ae.dataset.id}"]` : ""}` : null;
     try { fs = ae.selectionStart; fe = ae.selectionEnd; } catch (_){}
   }
@@ -1346,33 +1559,78 @@ function onClick(e){
     case "import": fileInput.click(); break;
     case "export-json": download(slug(s.name)+".json", JSON.stringify(s,null,2), "application/json"); break;
     case "export-txt": download(slug(s.name)+".txt", songText(s), "text/plain"); break;
-    case "print": window.print(); break;
+    case "print": ui.printFor = null; render(); window.print(); break;
+    case "print-for": ui.printFor = id || null; render(); window.print(); break;
     case "theory-toggle": ui.showTheory = !ui.showTheory; render(); break;
     case "theme-switch": DB.theme = DB.theme === "rich" ? "mono" : "rich"; persist(); render(); break;
     case "colors-toggle": DB.colors = DB.colors === false ? true : false; persist(); render(); break;
 
     case "view-tabs": DB.view = "tabs"; persist(); render(); break;
     case "view-struct": DB.view = "struct"; clearTabSel(); persist(); render(); break;
-    case "sec-add": case "sec-pause": {
-      const e = a === "sec-pause" ? newSection("break", "pause") : newSection(el.dataset.name || "");
-      s.structure.push(e); persist(); render();
-      if (!e.name){ const n = app.querySelector(`[data-sbind="name"][data-id="${e.id}"]`); if (n) n.focus(); }
+    case "sec-add": {
+      const r = addSectionNamed(s, el.dataset.name || "");
+      persist(); render();
+      if (r.fresh && !r.d.name){ const n = app.querySelector(`[data-dbind="name"][data-id="${r.d.id}"]`); if (n) n.focus(); }
       break;
     }
+    case "sec-pause": { const e2 = newSection(null, "pause"); s.structure.push(e2); persist(); render(); break; }
     case "sec-move": move(s.structure, id, +el.dataset.dir); persist(); render(); break;
     case "sec-del": s.structure = s.structure.filter(x => x.id !== id); persist(); render(); break;
-    case "sec-dup": {
+    case "sec-dup": {                                                // another use of the same part
       const i = s.structure.findIndex(x => x.id === id); if (i < 0) break;
-      const src = s.structure[i], c = JSON.parse(JSON.stringify(src));
-      c.id = uid(); c.name = src.name ? src.name + " var" : ""; s.structure.splice(i + 1, 0, c); persist(); render();
-      const n = app.querySelector(`[data-sbind="name"][data-id="${c.id}"]`); if (n){ n.focus(); n.select(); }
+      const c = JSON.parse(JSON.stringify(s.structure[i])); c.id = uid(); s.structure.splice(i + 1, 0, c); ui.secSel = c.id; persist(); render(); break;
+    }
+    case "arr-sec": {
+      const e2 = s.structure.find(x => x.id === id); if (!e2) break;
+      ui.secSel = ui.secSel === id ? null : id; if (e2.def && ui.secSel) ui.defOpen = e2.def; render();
+      const c = ui.secSel && document.getElementById("pc-" + e2.def); if (c) c.scrollIntoView({ block: "nearest", behavior: "smooth" });
       break;
     }
-    case "unlink": { const e2 = s.structure.find(x => x.id === id); if (e2){ e2.links = e2.links.filter(l => !(l.t === el.dataset.t && l.p === el.dataset.p)); persist(); render(); } break; }
+    case "def-open": ui.defOpen = ui.defOpen === id ? null : id; render(); break;
+    case "def-add": { const d = newDef(s, ""); ui.defOpen = d.id; persist(); render(); const n = app.querySelector(`[data-dbind="name"][data-id="${d.id}"]`); if (n) n.focus(); break; }
+    case "def-place": { const d = s.defs.find(x => x.id === id); if (d){ const e2 = addInstance(s, d); ui.secSel = e2.id; persist(); render(); } break; }
+    case "def-hue": { const d = s.defs.find(x => x.id === id); if (d){ d.hue = +el.dataset.h; persist(); render(); } break; }
+    case "def-layer": {
+      const d = s.defs.find(x => x.id === id); if (!d) break;
+      const b = el.dataset.b;
+      if (layerOf(d, b)) d.layers = d.layers.filter(l => l.b !== b);
+      else { d.layers.push({ b, what: "" }); d.layers.sort((x, y) => s.band.findIndex(m => m.id === x.b) - s.band.findIndex(m => m.id === y.b)); }
+      persist(); render();
+      if (layerOf(d, b)){ const n = app.querySelector(`[data-lbind][data-id="${d.id}"][data-b="${b}"]`); if (n) n.focus(); }
+      break;
+    }
+    case "def-dup": {
+      const d = s.defs.find(x => x.id === id); if (!d) break;
+      const c = JSON.parse(JSON.stringify(d)); c.id = uid(); c.name = (d.name || "part") + " 2";
+      const cnt = SEC_HUES.map((_, i) => s.defs.filter(x => x.hue === i).length); c.hue = cnt.indexOf(Math.min(...cnt));
+      s.defs.splice(s.defs.indexOf(d) + 1, 0, c); ui.defOpen = c.id; persist(); render();
+      const n = app.querySelector(`[data-dbind="name"][data-id="${c.id}"]`); if (n){ n.focus(); n.select(); }
+      break;
+    }
+    case "def-del": {
+      const d = s.defs.find(x => x.id === id); if (!d) break;
+      const n = defUses(s, d).length;
+      if (n && !confirm(`Delete "${defName(d)}" and its ${n} section${n > 1 ? "s" : ""} in the song?`)) break;
+      s.defs = s.defs.filter(x => x !== d); s.structure = s.structure.filter(e2 => e2.def !== d.id); persist(); render(); break;
+    }
+    case "def-unlink": { const d = s.defs.find(x => x.id === id); if (d){ d.links = d.links.filter(l => !(l.t === el.dataset.t && l.p === el.dataset.p)); persist(); render(); } break; }
+    case "band-add": {
+      const m = { id: uid(), name: el.dataset.name || "" }; s.band.push(m); persist(); render();
+      if (!m.name){ const n = app.querySelector(`[data-band][data-id="${m.id}"]`); if (n) n.focus(); }
+      break;
+    }
+    case "band-del": {
+      const m = s.band.find(x => x.id === id); if (!m) break;
+      const used = s.defs.filter(d => layerOf(d, id)).length;
+      if (used && !confirm(`Remove ${m.name || "this member"}? ${used} part${used > 1 ? "s lose" : " loses"} this layer.`)) break;
+      s.band = s.band.filter(x => x !== m); s.defs.forEach(d => { d.layers = d.layers.filter(l => l.b !== id); }); persist(); render(); break;
+    }
     case "go-part": DB.view = "tabs"; ui.trackId = el.dataset.t; ui.partId = el.dataset.p; clearTabSel(); persist(); render(); break;
     case "place-part": {
       const t = s.tracks.find(x => x.id === el.dataset.t), p = t && t.parts.find(x => x.id === el.dataset.p); if (!p) break;
-      const e2 = newSection(p.name); e2.links = [{ t: t.id, p: p.id }]; s.structure.push(e2); persist(); render(); break;
+      let d = defByName(s, p.name); if (!d) d = newDef(s, p.name);
+      if (!d.links.some(l => l.t === t.id && l.p === p.id)) d.links.push({ t: t.id, p: p.id });
+      addInstance(s, d); persist(); render(); break;
     }
     case "struct-from-parts": structFromParts(s); persist(); render(); break;
     case "chart-tabs": s.chartTabs = s.chartTabs === false; persist(); render(); break;
@@ -1464,9 +1722,82 @@ function onClick(e){
       persist(); render(); break;
     }
     case "tclear": clearTabSel(); render(); break;
+    case "tfret": nudgeSelFret(+el.dataset.d); break;
+    case "tstr": moveSelString(+el.dataset.d); break;
+    case "tdel": deleteSel(); break;
   }
 }
 function clearTabSel(){ ui.tabSel = new Set(); ui.tabSelPart = null; ui.tabAnchor = null; }
+
+/* ---------- edit recorded notes: acts on the tab selection ---------- */
+function selNotes(){
+  const part = findPart(ui.tabSelPart); if (!part) return [];
+  const out = [];
+  ui.tabSel.forEach(k => { const [bid, ni] = k.split(":"); const b = part.blocks.find(x => x.id === bid); if (b && b.notes[+ni]) out.push({ b, n: b.notes[+ni] }); });
+  return out;
+}
+function setSelFret(f){
+  f = Math.max(0, Math.min(MAX_FRET, f));
+  selNotes().forEach(o => { o.n.fret = f; });
+  persist(); render();
+}
+function nudgeSelFret(d){
+  selNotes().forEach(o => { o.n.fret = Math.max(0, Math.min(MAX_FRET, o.n.fret + d)); });
+  persist(); render();
+}
+function moveSelString(dir){                                        // +1 = next higher string; pitch stays the same
+  const t = currentTrack(); if (!t) return;
+  selNotes().forEach(o => {
+    const to = o.n.string + dir; if (to < 0 || to >= t.tuning.length) return;
+    const lo = dir > 0 ? o.n.string : to, a = noteToPc(t.tuning[lo]), b = noteToPc(t.tuning[lo + 1]);
+    if (a == null || b == null) return;
+    const f = o.n.fret - dir * ((b - a + 12) % 12);
+    if (f < 0 || f > MAX_FRET) return;
+    if (o.b.mode === "chord" && o.b.notes.some(x => x !== o.n && x.string === to)) return;   // chord: one note per string
+    o.n.string = to; o.n.fret = f;
+  });
+  persist(); render();
+}
+function deleteSel(){
+  const part = findPart(ui.tabSelPart); if (!part) return;
+  const keys = flatKeys(part), idx = [...ui.tabSel].map(k => keys.indexOf(k)).filter(i => i >= 0);
+  const first = idx.length ? Math.min(...idx) : 0;
+  const sel = selNotes();
+  sel.forEach(o => { o.b.notes = o.b.notes.filter(x => x !== o.n); });
+  part.blocks = part.blocks.filter(b => b.notes.length);
+  const after = flatKeys(part);
+  if (after.length){ const k = after[Math.min(first, after.length - 1)]; ui.tabSel = new Set([k]); ui.tabAnchor = k; }
+  else clearTabSel();
+  persist(); render();
+}
+function stepSel(dir){
+  const part = findPart(ui.tabSelPart); if (!part) return;
+  const keys = flatKeys(part); if (!keys.length) return;
+  const cur = ui.tabAnchor && ui.tabSel.has(ui.tabAnchor) ? ui.tabAnchor : [...ui.tabSel][0];
+  const i = Math.max(0, Math.min(keys.length - 1, keys.indexOf(cur) + dir));
+  ui.tabSel = new Set([keys[i]]); ui.tabAnchor = keys[i];
+  render();
+}
+let _fretBuf = null;                                                // "1" then "2" quickly → fret 12
+function onKeyDown(e){
+  if (!ui.tabSel.size || ui.shared || DB.view === "struct" || ui.instMgr.open) return;
+  const tg = e.target;
+  if (tg && (tg.tagName === "INPUT" || tg.tagName === "SELECT" || tg.tagName === "TEXTAREA" || tg.isContentEditable)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key;
+  if (/^[0-9]$/.test(k)){
+    const d = +k, now = Date.now();
+    let v = d;
+    if (_fretBuf && now - _fretBuf.t < 900 && _fretBuf.v > 0 && _fretBuf.v * 10 + d <= MAX_FRET) v = _fretBuf.v * 10 + d;
+    _fretBuf = { v, t: now };
+    e.preventDefault(); setSelFret(v); return;
+  }
+  _fretBuf = null;
+  if (k === "ArrowUp" || k === "ArrowDown"){ e.preventDefault(); const d = k === "ArrowUp" ? 1 : -1; if (e.shiftKey) nudgeSelFret(d); else moveSelString(d); return; }
+  if (k === "ArrowLeft" || k === "ArrowRight"){ e.preventDefault(); stepSel(k === "ArrowRight" ? 1 : -1); return; }
+  if (k === "Delete" || k === "Backspace"){ e.preventDefault(); deleteSel(); return; }
+  if (k === "Escape"){ clearTabSel(); render(); }
+}
 function updateDraft(el){
   const d = ui.instMgr.draft; if (!d) return;
   const f = el.dataset.im, i = +el.dataset.i;
@@ -1479,7 +1810,7 @@ function updateDraft(el){
 function onInput(e){
   const el = e.target;
   if (el.dataset.im){ updateDraft(el); return; }
-  if (el.dataset.sbind){ applySbind(el, false); return; }
+  if (el.dataset.sbind || el.dataset.dbind || el.dataset.lbind || el.dataset.band){ applySbind(el, false); return; }
   const b = el.dataset.bind;
   if (b) applyBind(b, el.dataset.id, el.value, false);
 }
@@ -1489,10 +1820,16 @@ function onChange(e){
   // structure edits: render after focus has moved, so tabbing through a row keeps going
   if (el.dataset.sbind){ applySbind(el, false); setTimeout(render, 0); return; }
   if (el.dataset.bind === "song.bpm" || el.dataset.bind === "song.sig"){ applyBind(el.dataset.bind, null, el.value, false); setTimeout(render, 0); return; }
-  if (a === "link-part"){
-    const e2 = currentSong().structure.find(x => x.id === el.dataset.id);
-    if (e2 && el.value){ const [t, p] = el.value.split("|"); if (!e2.links.some(l => l.t === t && l.p === p)) e2.links.push({ t, p }); persist(); }
+  if (el.dataset.dbind || el.dataset.lbind || el.dataset.band){ applySbind(el, false); setTimeout(render, 0); return; }
+  if (a === "def-link"){
+    const d = currentSong().defs.find(x => x.id === el.dataset.id);
+    if (d && el.value){ const [t, p] = el.value.split("|"); if (!d.links.some(l => l.t === t && l.p === p)) d.links.push({ t, p }); persist(); }
     render(); return;
+  }
+  if (a === "sec-def"){
+    const s = currentSong(), e2 = s.structure.find(x => x.id === el.dataset.id); if (!e2) return;
+    if (el.value === "__new"){ const d = newDef(s, ""); e2.def = d.id; ui.defOpen = d.id; persist(); render(); const n = app.querySelector(`[data-dbind="name"][data-id="${d.id}"]`); if (n) n.focus(); return; }
+    e2.def = el.value; persist(); render(); return;
   }
   if (a === "select-song"){ DB.activeSongId = el.value; ui.trackId=null; ui.partId=null; persist(); render(); return; }
   if (a === "tuning-preset"){
@@ -1504,6 +1841,7 @@ function onChange(e){
     return;
   }
   if (a === "seqno"){ setSeqNo(el.dataset.id, el.value); return; }
+  if (a === "tfret-set"){ const f = parseInt(el.value, 10); if (!isNaN(f)) setSelFret(f); else render(); return; }
   if (a === "add-track"){ if (el.value){ const t = newTrack(el.value); currentSong().tracks.push(t); ui.trackId = t.id; ui.partId = t.parts[0].id; ui.picker.controls = {}; clearTabSel(); persist(); render(); } return; }
   if (a === "xlate-inst"){ ui.xlate.inst = el.value; ui.xlate.preset = Object.keys(INST(el.value).presets)[0]; render(); return; }
   if (a === "xlate-preset"){ ui.xlate.preset = el.value; return; }
@@ -1525,6 +1863,7 @@ function onDblClick(e){
 
 app.addEventListener("click", onClick);
 app.addEventListener("dblclick", onDblClick);
+document.addEventListener("keydown", onKeyDown);
 app.addEventListener("pointerdown", onPointerDown);
 app.addEventListener("input", onInput);
 app.addEventListener("change", onChange);

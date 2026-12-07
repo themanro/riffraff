@@ -38,14 +38,17 @@ Fonts: `--sans` = IBM Plex Sans, `--mono` = IBM Plex Mono.
 | Card | `.panel`, `.part`, `.srows`, `table.ctab` | White, 1px `--line` border, `--radius`, `--shadow-sm`. |
 | Section label | `h2.sect` | 12px, uppercase, muted. |
 | Chip | `.chip` | Pill, 24px high. `×` removes it. |
-| Roadmap | `.road .rs` | Flex width = bars × repeats. Pauses are hatched. |
-| Section tint | `secBg()` in `app.js` | Same base name gets the same hue ("Intro" and "Intro var"). Light fill, dark text. |
+| Arrangement | `.arr` (`.ahead`, `.acell`, `.alab`) | CSS grid. Column width = bars × repeats (`fr`). Row 1 = parts, then one lane per band member. The same part back to back merges into one lane block. Scrolls sideways when a bar is narrower than `--barw`. Pauses are hatched. Print uses `.arrprint`: lines of `PRINT_BARS` (8) bars, same scale on each line (`.afill` pads a short line), text wraps. Inside a block: a thin line at each bar and a heavy line where a repeat starts (`.bars` / `.reps`, `--n` / `--r`). Text has its own background so lines pass behind it. |
+| Part color | `.hue` + `style="--h:N"` | `--h` comes from `SEC_HUES[def.hue]`. `.hue` sets `--tint`, `--ink`, `--edge`, `--solid`. Wood only; mono and print ignore it. |
+| Part card | `.pcard` | Collapsed: swatch, name, use count, "+ add", layer summary. Open: name, swatches, one row per band member, note, tab links. |
 | Fretboard | `.fbwrap table.fb` | Rosewood. The only dark surface. Note markers use `pcColor()`. |
 
 ## Visual rules
 
 - Draw one line between two rows. An input inside a row must not add a second line.
 - Do not add explainer text in the UI. Labels only.
+- The app uses the full browser width. Do not set a max-width on `#app`.
+- Never use a one-sided accent border (a thick colored left edge, `border-left` or `inset Npx 0 0` shadow). Use a fill or an even 1px edge on all sides.
 - Put the brackets around part names (`[Riff A]`) in mono only. Wood hides them with `.br`.
 - Use `pcText(pc)` for colored note text on light surfaces. Use `pcColor(pc)` for fills on the neck and the piano.
 - Keep tab text monospaced.

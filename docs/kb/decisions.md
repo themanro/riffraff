@@ -51,3 +51,18 @@ Newest entries are at the bottom. Format: ID, date, decision, reason, consequenc
 - **Decision:** Do not commit or push unless the owner says so. Test every change on the local preview first (`http://localhost:8777/?fresh=N`).
 - **Reason:** The live site is used to share songs. Untested changes break shared links.
 - **Consequence:** Local work can be many versions ahead of the live site. [releases.md](releases.md) shows the gap.
+
+## D-011 · 2026-12-07 · Edit recorded notes through the tab selection
+- **Decision:** Note editing acts on the notes selected in the rendered tab. Keyboard shortcuts and selection-bar buttons do the same actions.
+- **Reason:** Selection already exists for techniques. One model for "pick notes, then act" is easier to learn.
+- **Consequence:** A string move keeps the pitch. The move does not happen when the fret goes out of range, or when a chord already has a note on the target string. Shortcuts do nothing while focus is in a text field.
+
+## D-012 · 2026-12-07 · Song parts are masters; sections are uses
+- **Decision:** A song has `defs[]` (parts) and `band[]` (members). A part holds the name, color, note, layers and tab links. A section holds only `def`, bars, repeats and a note.
+- **Reason:** The same part comes back many times in a song. The owner wants to change it once and see the change everywhere. Layers show who plays what.
+- **Consequence:** `migrateSong()` converts old songs on load, from storage, import and share links. It must stay idempotent. Bars stay on the section, because the same part can be shorter or longer. Print uses a band matrix, not the colors (D-004).
+
+## D-013 · 2026-12-07 · Chart prints landscape, whole band or one member
+- **Decision:** The structure chart uses the named page `chart` (`@page chart { size: A4 landscape }`). The print buttons are "print all" plus one button for each band member.
+- **Reason:** The arrangement and the band matrix need the width. Each player wants a sheet with only their part.
+- **Consequence:** Tab printing keeps the printer default orientation. A member copy finds that member's tabs by track name, so name tracks like the band members.
